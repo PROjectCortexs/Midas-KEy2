@@ -1,0 +1,9 @@
+# Dependencies
+node_modules/
+
+# Local environment — NEVER commit this
+.env
+
+# Logs
+*.log
+npm-debug.log*
