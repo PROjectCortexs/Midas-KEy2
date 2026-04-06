@@ -1,99 +1,81 @@
-const { Pool } = require('pg');
+const { MongoClient } = require('mongodb');
 
-const pool = new Pool({
-  connectionString: process.env.DATABASE_URL,
-  ssl: process.env.DATABASE_URL && !process.env.DATABASE_URL.includes('localhost')
-    ? { rejectUnauthorized: false }
-    : false,
-});
+let db, keys;
 
 async function init() {
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS keys (
-      id            SERIAL PRIMARY KEY,
-      key_string    VARCHAR(20) UNIQUE NOT NULL,
-      discord_user_id VARCHAR(20) NOT NULL,
-      created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-      expires_at    TIMESTAMPTZ NOT NULL
-    )
-  `);
-  await pool.query(`
-    CREATE INDEX IF NOT EXISTS idx_keys_user ON keys (discord_user_id)
-  `);
+  const client = new MongoClient(process.env.DATABASE_URL);
+  await client.connect();
+  db = client.db();                       // uses the DB name from the connection string
+  keys = db.collection('keys');
+
+  // Indexes for fast lookups
+  await keys.createIndex({ key_string: 1 }, { unique: true });
+  await keys.createIndex({ discord_user_id: 1 });
+  await keys.createIndex({ expires_at: 1 });
+
+  console.log('[ZH DB] Connected to MongoDB');
 }
 
 async function getActiveKey(userId) {
-  const { rows } = await pool.query(
-    'SELECT key_string, expires_at FROM keys WHERE discord_user_id = $1 AND expires_at > NOW()',
-    [userId]
-  );
-  return rows[0] || null;
+  const doc = await keys.findOne({
+    discord_user_id: userId,
+    expires_at: { $gt: new Date() },
+  });
+  return doc || null;
 }
 
 async function isKeyTaken(keyString) {
-  const { rows } = await pool.query(
-    'SELECT 1 FROM keys WHERE key_string = $1',
-    [keyString]
-  );
-  return rows.length > 0;
+  const doc = await keys.findOne({ key_string: keyString });
+  return !!doc;
 }
 
 async function createKey(keyString, userId) {
   const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
-  await pool.query(
-    'INSERT INTO keys (key_string, discord_user_id, expires_at) VALUES ($1, $2, $3)',
-    [keyString, userId, expiresAt]
-  );
+  await keys.insertOne({
+    key_string: keyString,
+    discord_user_id: userId,
+    created_at: new Date(),
+    expires_at: expiresAt,
+  });
   return expiresAt;
 }
 
 async function revokeByUser(userId) {
-  const { rows } = await pool.query(
-    'DELETE FROM keys WHERE discord_user_id = $1 RETURNING key_string',
-    [userId]
-  );
-  return rows[0]?.key_string || null;
+  const doc = await keys.findOneAndDelete({ discord_user_id: userId });
+  return doc?.key_string || null;
 }
 
 async function revokeByKey(keyString) {
-  const { rows } = await pool.query(
-    'DELETE FROM keys WHERE key_string = $1 RETURNING key_string',
-    [keyString]
-  );
-  return rows[0]?.key_string || null;
+  const doc = await keys.findOneAndDelete({ key_string: keyString });
+  return doc?.key_string || null;
 }
 
 async function getStats() {
-  const { rows } = await pool.query(`
-    SELECT
-      COUNT(*)                                        AS total,
-      COUNT(*) FILTER (WHERE expires_at > NOW())      AS active,
-      COUNT(*) FILTER (WHERE expires_at <= NOW())     AS expired
-    FROM keys
-  `);
-  return rows[0];
+  const now = new Date();
+  const [total, active, expired] = await Promise.all([
+    keys.countDocuments(),
+    keys.countDocuments({ expires_at: { $gt: now } }),
+    keys.countDocuments({ expires_at: { $lte: now } }),
+  ]);
+  return { total: String(total), active: String(active), expired: String(expired) };
 }
 
 async function listKeys(activeOnly = true, limit = 20) {
-  const query = activeOnly
-    ? 'SELECT key_string, discord_user_id, expires_at FROM keys WHERE expires_at > NOW() ORDER BY created_at DESC LIMIT $1'
-    : 'SELECT key_string, discord_user_id, expires_at FROM keys ORDER BY created_at DESC LIMIT $1';
-  const { rows } = await pool.query(query, [limit]);
-  return rows;
+  const filter = activeOnly ? { expires_at: { $gt: new Date() } } : {};
+  return keys.find(filter).sort({ created_at: -1 }).limit(limit).toArray();
 }
 
 async function cleanExpired() {
-  const { rowCount } = await pool.query('DELETE FROM keys WHERE expires_at < NOW()');
-  return rowCount;
+  const { deletedCount } = await keys.deleteMany({ expires_at: { $lt: new Date() } });
+  return deletedCount;
 }
 
-/** Returns true if the key exists and has not expired. */
 async function validateKey(keyString) {
-  const { rows } = await pool.query(
-    'SELECT 1 FROM keys WHERE key_string = $1 AND expires_at > NOW()',
-    [keyString]
-  );
-  return rows.length > 0;
+  const doc = await keys.findOne({
+    key_string: keyString,
+    expires_at: { $gt: new Date() },
+  });
+  return !!doc;
 }
 
 module.exports = {
