@@ -1,6 +1,6 @@
 require('dotenv').config();
 
-const { Client, GatewayIntentBits, Partials, Events } = require('discord.js');
+const { Client, GatewayIntentBits, Events, REST, Routes, SlashCommandBuilder } = require('discord.js');
 const crypto  = require('crypto');
 const express = require('express');
 const db      = require('./db');
@@ -12,15 +12,47 @@ if (!BOT_TOKEN || !DATABASE_URL || !OWNER_ID) {
   process.exit(1);
 }
 
+// ── Slash command definitions ────────────────────────────────────────────────
+const commands = [
+  new SlashCommandBuilder()
+    .setName('key')
+    .setDescription('Get your ZeroHuman access key'),
+
+  new SlashCommandBuilder()
+    .setName('admin')
+    .setDescription('Admin key management (owner only)')
+    .addSubcommand(sub =>
+      sub.setName('generate')
+        .setDescription('Generate a key for a user')
+        .addUserOption(opt => opt.setName('user').setDescription('Target user').setRequired(true))
+    )
+    .addSubcommand(sub =>
+      sub.setName('revoke')
+        .setDescription('Revoke a key by user or key string')
+        .addUserOption(opt => opt.setName('user').setDescription('Target user'))
+        .addStringOption(opt => opt.setName('key').setDescription('Key string (e.g. ZH-XXXX-XXXX-XXXX)'))
+    )
+    .addSubcommand(sub =>
+      sub.setName('stats')
+        .setDescription('View key statistics')
+    )
+    .addSubcommand(sub =>
+      sub.setName('list')
+        .setDescription('List keys')
+        .addStringOption(opt =>
+          opt.setName('filter')
+            .setDescription('Which keys to show')
+            .addChoices(
+              { name: 'Active only', value: 'active' },
+              { name: 'All', value: 'all' },
+            )
+        )
+    ),
+].map(c => c.toJSON());
+
 // ── Discord client ───────────────────────────────────────────────────────────────────
 const client = new Client({
-  intents: [
-    GatewayIntentBits.Guilds,
-    GatewayIntentBits.GuildMessages,
-    GatewayIntentBits.MessageContent,
-    GatewayIntentBits.DirectMessages,
-  ],
-  partials: [Partials.Channel, Partials.Message],
+  intents: [GatewayIntentBits.Guilds],
 });
 
 // ── Helpers ──────────────────────────────────────────────────────────────────────────
@@ -67,6 +99,11 @@ client.once(Events.ClientReady, async () => {
   await db.init();
   console.log(`[ZH Bot] Logged in as ${client.user.tag}`);
 
+  // Register slash commands globally
+  const rest = new REST().setToken(BOT_TOKEN);
+  await rest.put(Routes.applicationCommands(client.user.id), { body: commands });
+  console.log('[ZH Bot] Slash commands registered');
+
   // Clean up expired keys every hour
   setInterval(async () => {
     try {
@@ -78,131 +115,100 @@ client.once(Events.ClientReady, async () => {
   }, 60 * 60 * 1000);
 });
 
-// ── Message handler ───────────────────────────────────────────────────────────────────
-client.on(Events.MessageCreate, async (message) => {
-  if (message.author.bot) return;
+// ── Interaction handler ───────────────────────────────────────────────────────────────
+client.on(Events.InteractionCreate, async (interaction) => {
+  if (!interaction.isChatInputCommand()) return;
 
-  const raw = message.content.trim();
-  const lower = raw.toLowerCase();
-  const isOwner = message.author.id === OWNER_ID;
+  const { commandName } = interaction;
 
-  // ── !key — get or return active key (all users) ────────────────────────────────────
-  if (lower === '!key') {
+  // ── /key — get or return active key (all users, ephemeral) ───────────────────────
+  if (commandName === 'key') {
+    await interaction.deferReply({ ephemeral: true });
     try {
-      const { key, expiresAt, isNew } = await getOrCreateKey(message.author.id);
+      const { key, expiresAt, isNew } = await getOrCreateKey(interaction.user.id);
       const msg = isNew
         ? `🔑 Here is your **ZeroHuman** key:\n\`\`\`\n${key}\n\`\`\`Expires ${expireTag(expiresAt)}`
         : `🔑 You already have an active key:\n\`\`\`\n${key}\n\`\`\`Expires ${expireTag(expiresAt)}`;
-      await message.reply(msg);
+      await interaction.editReply(msg);
     } catch (err) {
-      console.error('[ZH Bot] !key error:', err);
-      await message.reply('❌ Something went wrong. Please try again later.');
+      console.error('[ZH Bot] /key error:', err);
+      await interaction.editReply('❌ Something went wrong. Please try again later.');
     }
     return;
   }
 
-  // ── Admin commands (OWNER_ID only) ──────────────────────────────────────────────────
-  if (!isOwner) return;
+  // ── /admin — owner only, all replies ephemeral ───────────────────────────────────
+  if (commandName === 'admin') {
+    if (interaction.user.id !== OWNER_ID) {
+      return interaction.reply({ content: '❌ You are not authorized to use admin commands.', ephemeral: true });
+    }
 
-  const parts = raw.split(/\s+/);
-  if (parts[0].toLowerCase() !== '!admin') return;
-
-  const sub = parts[1]?.toLowerCase();
-
-  // !! !admin generate @user
-  if (sub === 'generate') {
-    const target = message.mentions.users.first();
-    if (!target) return message.reply('Usage: `!admin generate @user`');
+    await interaction.deferReply({ ephemeral: true });
+    const sub = interaction.options.getSubcommand();
 
     try {
-      await db.revokeByUser(target.id); // clear any existing key first
+      // /admin generate @user
+      if (sub === 'generate') {
+        const target = interaction.options.getUser('user');
+        await db.revokeByUser(target.id);
 
-      let keyString = null;
-      for (let i = 0; i < 10; i++) {
-        const candidate = generateKey();
-        if (!(await db.isKeyTaken(candidate))) { keyString = candidate; break; }
+        let keyString = null;
+        for (let i = 0; i < 10; i++) {
+          const candidate = generateKey();
+          if (!(await db.isKeyTaken(candidate))) { keyString = candidate; break; }
+        }
+        if (!keyString) throw new Error('Could not generate unique key');
+
+        const expiresAt = await db.createKey(keyString, target.id);
+        await interaction.editReply(
+          `✅ Key generated for **${target.tag}**:\n\`\`\`\n${keyString}\n\`\`\`Expires ${expireTag(expiresAt)}`
+        );
+
+      // /admin revoke @user | key:ZH-XXXX
+      } else if (sub === 'revoke') {
+        const target = interaction.options.getUser('user');
+        const keyArg = interaction.options.getString('key')?.toUpperCase();
+
+        if (!target && !keyArg) {
+          return interaction.editReply('❌ Provide either a user or a key string.');
+        }
+
+        const revoked = target
+          ? await db.revokeByUser(target.id)
+          : await db.revokeByKey(keyArg);
+
+        await interaction.editReply(
+          revoked ? `✅ Revoked key: \`${revoked}\`` : '❌ No active key found for that target.'
+        );
+
+      // /admin stats
+      } else if (sub === 'stats') {
+        const s = await db.getStats();
+        await interaction.editReply(
+          `📊 **Key Statistics**\n` +
+          `Active:  **${s.active}**\n` +
+          `Expired: **${s.expired}** (pending cleanup)\n` +
+          `Total in DB: **${s.total}**`
+        );
+
+      // /admin list [active|all]
+      } else if (sub === 'list') {
+        const activeOnly = interaction.options.getString('filter') !== 'all';
+        const rows = await db.listKeys(activeOnly, 20);
+        if (rows.length === 0) return interaction.editReply('No keys found.');
+
+        const lines = rows.map(r =>
+          `\`${r.key_string}\` — <@${r.discord_user_id}> — expires ${expireTag(r.expires_at)}`
+        );
+        const header = `📋 **Keys (${activeOnly ? 'active' : 'all'} — up to 20):**\n`;
+        const body = header + lines.join('\n');
+        await interaction.editReply(body.length <= 2000 ? body : body.slice(0, 1997) + '…');
       }
-      if (!keyString) throw new Error('Could not generate unique key');
 
-      const expiresAt = await db.createKey(keyString, target.id);
-      await message.reply(
-        `✅ Key generated for **${target.tag}**:\n\`\`\`\n${keyString}\n\`\`\`Expires ${expireTag(expiresAt)}`
-      );
     } catch (err) {
-      console.error('[ZH Bot] !admin generate error:', err);
-      await message.reply('❌ Error generating key.');
+      console.error(`[ZH Bot] /admin ${sub} error:`, err);
+      await interaction.editReply('❌ Something went wrong.');
     }
-
-  // !! !admin revoke @user  OR  !admin revoke ZH-XXXX-XXXX-XXXX
-  } else if (sub === 'revoke') {
-    const target = message.mentions.users.first();
-    const keyArg = target ? null : parts[2]?.toUpperCase();
-
-    if (!target && !keyArg) {
-      return message.reply('Usage: `!admin revoke @user` or `!admin revoke <key>`');
-    }
-
-    try {
-      const revoked = target
-        ? await db.revokeByUser(target.id)
-        : await db.revokeByKey(keyArg);
-
-      if (revoked) {
-        await message.reply(`✅ Revoked key: \`${revoked}\``);
-      } else {
-        await message.reply('❌ No active key found for that target.');
-      }
-    } catch (err) {
-      console.error('[ZH Bot] !admin revoke error:', err);
-      await message.reply('❌ Error revoking key.');
-    }
-
-  // !! !admin stats
-  } else if (sub === 'stats') {
-    try {
-      const s = await db.getStats();
-      await message.reply(
-        `📊 **Key Statistics**\n` +
-        `Active:  **${s.active}**\n` +
-        `Expired: **${s.expired}** (pending cleanup)\n` +
-        `Total in DB: **${s.total}**`
-      );
-    } catch (err) {
-      console.error('[ZH Bot] !admin stats error:', err);
-      await message.reply('❌ Error fetching stats.');
-    }
-
-  // !! !admin list [active|all]
-  } else if (sub === 'list') {
-    const activeOnly = parts[2]?.toLowerCase() !== 'all';
-
-    try {
-      const rows = await db.listKeys(activeOnly, 20);
-      if (rows.length === 0) return message.reply('No keys found.');
-
-      const lines = rows.map(r =>
-        `\`${r.key_string}\` — <@${r.discord_user_id}> — expires ${expireTag(r.expires_at)}`
-      );
-      const header = `📋 **Keys (${activeOnly ? 'active' : 'all'} — up to 20):**\n`;
-      const body = header + lines.join('\n');
-
-      // Stay within Discord's 2 000-character message limit
-      await message.reply(body.length <= 2000 ? body : body.slice(0, 1997) + '…');
-    } catch (err) {
-      console.error('[ZH Bot] !admin list error:', err);
-      await message.reply('❌ Error listing keys.');
-    }
-
-  // !! !admin (unknown sub-command → show help)
-  } else {
-    await message.reply(
-      '**Admin Commands**\n' +
-      '`!admin generate @user` — Force-generate a key for a user\n' +
-      '`!admin revoke @user` — Revoke a user\'s key\n' +
-      '`!admin revoke <key>` — Revoke a specific key\n' +
-      '`!admin stats` — View key statistics\n' +
-      '`!admin list [active|all]` — List keys (default: active only)'
-    );
   }
 });
 // ── HTTP API (used by zerohuman.lua to validate keys) ───────────────────────
