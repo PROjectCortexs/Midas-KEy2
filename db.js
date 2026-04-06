@@ -87,6 +87,15 @@ async function cleanExpired() {
   return rowCount;
 }
 
+/** Returns true if the key exists and has not expired. */
+async function validateKey(keyString) {
+  const { rows } = await pool.query(
+    'SELECT 1 FROM keys WHERE key_string = $1 AND expires_at > NOW()',
+    [keyString]
+  );
+  return rows.length > 0;
+}
+
 module.exports = {
   init,
   getActiveKey,
@@ -97,4 +106,5 @@ module.exports = {
   getStats,
   listKeys,
   cleanExpired,
+  validateKey,
 };

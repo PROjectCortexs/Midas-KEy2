@@ -1,8 +1,9 @@
 require('dotenv').config();
 
 const { Client, GatewayIntentBits, Partials, Events } = require('discord.js');
-const crypto = require('crypto');
-const db = require('./db');
+const crypto  = require('crypto');
+const express = require('express');
+const db      = require('./db');
 
 // ── Validate required env vars ──────────────────────────────────────────────
 const { BOT_TOKEN, DATABASE_URL, OWNER_ID } = process.env;
@@ -204,7 +205,33 @@ client.on(Events.MessageCreate, async (message) => {
     );
   }
 });
+// ── HTTP API (used by zerohuman.lua to validate keys) ───────────────────────
+const app = express();
 
+app.get('/validate', async (req, res) => {
+  // Shared secret — set API_SECRET in Railway env vars
+  const secret = req.headers['x-api-secret'];
+  if (!process.env.API_SECRET || secret !== process.env.API_SECRET) {
+    return res.status(401).json({ valid: false, error: 'Unauthorized' });
+  }
+
+  const key = (req.query.key || '').trim().toUpperCase();
+  if (!key) return res.status(400).json({ valid: false, error: 'Missing key' });
+
+  try {
+    const isValid = await db.validateKey(key);
+    return res.json({ valid: isValid });
+  } catch (err) {
+    console.error('[ZH API] validate error:', err);
+    return res.status(500).json({ valid: false, error: 'Internal error' });
+  }
+});
+
+// Health-check endpoint (Railway uses this to confirm the service is up)
+app.get('/health', (_req, res) => res.json({ status: 'ok' }));
+
+const PORT = process.env.PORT || 3000;
+app.listen(PORT, () => console.log(`[ZH API] Listening on port ${PORT}`));
 // ── Start ────────────────────────────────────────────────────────────────────────────
 client.login(BOT_TOKEN).catch(err => {
   console.error('[ZH Bot] Login failed:', err);
