@@ -1,6 +1,6 @@
 require('dotenv').config();
 
-const { Client, GatewayIntentBits, Events, REST, Routes, SlashCommandBuilder } = require('discord.js');
+const { Client, GatewayIntentBits, Events, REST, Routes, SlashCommandBuilder, EmbedBuilder } = require('discord.js');
 const crypto  = require('crypto');
 const express = require('express');
 const db      = require('./db');
@@ -126,13 +126,19 @@ client.on(Events.InteractionCreate, async (interaction) => {
     await interaction.deferReply({ ephemeral: true });
     try {
       const { key, expiresAt, isNew } = await getOrCreateKey(interaction.user.id);
-      const msg = isNew
-        ? `🔑 Here is your **ZeroHuman** key:\n\`\`\`\n${key}\n\`\`\`Expires ${expireTag(expiresAt)}`
-        : `🔑 You already have an active key:\n\`\`\`\n${key}\n\`\`\`Expires ${expireTag(expiresAt)}`;
-      await interaction.editReply(msg);
+      const embed = new EmbedBuilder()
+        .setColor(0x1a1a1a)
+        .setTitle('🔑 Your ZeroHuman Key')
+        .setDescription(`\`\`\`\n${key}\n\`\`\``)
+        .addFields({ name: 'Status', value: isNew ? '✨ New key generated' : '♻️ Existing key', inline: true })
+        .addFields({ name: 'Expires', value: expireTag(expiresAt), inline: true })
+        .setFooter({ text: 'ZeroHuman • Keep your key private' })
+        .setTimestamp();
+      await interaction.editReply({ embeds: [embed] });
     } catch (err) {
       console.error('[ZH Bot] /key error:', err);
-      await interaction.editReply('❌ Something went wrong. Please try again later.');
+      const embed = new EmbedBuilder().setColor(0xff0000).setDescription('❌ Something went wrong. Please try again later.');
+      await interaction.editReply({ embeds: [embed] });
     }
     return;
   }
@@ -140,7 +146,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
   // ── /admin — owner only, all replies ephemeral ───────────────────────────────────
   if (commandName === 'admin') {
     if (interaction.user.id !== OWNER_ID) {
-      return interaction.reply({ content: '❌ You are not authorized to use admin commands.', ephemeral: true });
+      const embed = new EmbedBuilder().setColor(0xff0000).setDescription('❌ You are not authorized to use admin commands.');
+      return interaction.reply({ embeds: [embed], ephemeral: true });
     }
 
     await interaction.deferReply({ ephemeral: true });
@@ -160,9 +167,14 @@ client.on(Events.InteractionCreate, async (interaction) => {
         if (!keyString) throw new Error('Could not generate unique key');
 
         const expiresAt = await db.createKey(keyString, target.id);
-        await interaction.editReply(
-          `✅ Key generated for **${target.tag}**:\n\`\`\`\n${keyString}\n\`\`\`Expires ${expireTag(expiresAt)}`
-        );
+        const embed = new EmbedBuilder()
+          .setColor(0x00c853)
+          .setTitle('✅ Key Generated')
+          .addFields({ name: 'User', value: `<@${target.id}>`, inline: true })
+          .addFields({ name: 'Key', value: `\`${keyString}\``, inline: false })
+          .addFields({ name: 'Expires', value: expireTag(expiresAt), inline: true })
+          .setTimestamp();
+        await interaction.editReply({ embeds: [embed] });
 
       // /admin revoke @user | key:ZH-XXXX
       } else if (sub === 'revoke') {
@@ -170,44 +182,58 @@ client.on(Events.InteractionCreate, async (interaction) => {
         const keyArg = interaction.options.getString('key')?.toUpperCase();
 
         if (!target && !keyArg) {
-          return interaction.editReply('❌ Provide either a user or a key string.');
+          const errEmbed = new EmbedBuilder().setColor(0xff0000).setDescription('❌ Provide either a user or a key string.');
+          return interaction.editReply({ embeds: [errEmbed] });
         }
 
         const revoked = target
           ? await db.revokeByUser(target.id)
           : await db.revokeByKey(keyArg);
 
-        await interaction.editReply(
-          revoked ? `✅ Revoked key: \`${revoked}\`` : '❌ No active key found for that target.'
-        );
+        const embed = revoked
+          ? new EmbedBuilder().setColor(0x00c853).setTitle('✅ Key Revoked').setDescription(`\`${revoked}\``).setTimestamp()
+          : new EmbedBuilder().setColor(0xff0000).setDescription('❌ No active key found for that target.');
+        await interaction.editReply({ embeds: [embed] });
 
       // /admin stats
       } else if (sub === 'stats') {
         const s = await db.getStats();
-        await interaction.editReply(
-          `📊 **Key Statistics**\n` +
-          `Active:  **${s.active}**\n` +
-          `Expired: **${s.expired}** (pending cleanup)\n` +
-          `Total in DB: **${s.total}**`
-        );
+        const embed = new EmbedBuilder()
+          .setColor(0x1a1a1a)
+          .setTitle('📊 Key Statistics')
+          .addFields(
+            { name: 'Active', value: s.active, inline: true },
+            { name: 'Expired', value: s.expired, inline: true },
+            { name: 'Total', value: s.total, inline: true },
+          )
+          .setTimestamp();
+        await interaction.editReply({ embeds: [embed] });
 
       // /admin list [active|all]
       } else if (sub === 'list') {
         const activeOnly = interaction.options.getString('filter') !== 'all';
         const rows = await db.listKeys(activeOnly, 20);
-        if (rows.length === 0) return interaction.editReply('No keys found.');
+        if (rows.length === 0) {
+          const empty = new EmbedBuilder().setColor(0xff9800).setDescription('No keys found.');
+          return interaction.editReply({ embeds: [empty] });
+        }
 
         const lines = rows.map(r =>
           `\`${r.key_string}\` — <@${r.discord_user_id}> — expires ${expireTag(r.expires_at)}`
         );
-        const header = `📋 **Keys (${activeOnly ? 'active' : 'all'} — up to 20):**\n`;
-        const body = header + lines.join('\n');
-        await interaction.editReply(body.length <= 2000 ? body : body.slice(0, 1997) + '…');
+        const desc = lines.join('\n');
+        const embed = new EmbedBuilder()
+          .setColor(0x1a1a1a)
+          .setTitle(`📋 Keys — ${activeOnly ? 'Active' : 'All'} (up to 20)`)
+          .setDescription(desc.length <= 4096 ? desc : desc.slice(0, 4093) + '…')
+          .setTimestamp();
+        await interaction.editReply({ embeds: [embed] });
       }
 
     } catch (err) {
       console.error(`[ZH Bot] /admin ${sub} error:`, err);
-      await interaction.editReply('❌ Something went wrong.');
+      const embed = new EmbedBuilder().setColor(0xff0000).setDescription('❌ Something went wrong.');
+      await interaction.editReply({ embeds: [embed] });
     }
   }
 });
