@@ -241,6 +241,9 @@ client.on(Events.InteractionCreate, async (interaction) => {
 const app = express();
 const rateLimit = require('express-rate-limit');
 
+// Railway routes through a reverse proxy — required for accurate per-IP rate limiting
+app.set('trust proxy', 1);
+
 // Rate limit: 5 attempts per IP per minute on /validate
 const validateLimiter = rateLimit({
   windowMs: 60_000,
@@ -280,6 +283,39 @@ app.post('/validate', validateLimiter, express.json(), async (req, res) => {
     }
     console.error('[ZH API] validate error:', err);
     return res.status(500).json({ valid: false, error: 'Internal error' });
+  }
+});
+
+// ── Telemetry endpoint (app stability data only, requires valid session) ────
+const telemetryLimiter = rateLimit({
+  windowMs: 60_000,
+  max: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { ok: false, error: 'Rate limited' },
+});
+
+app.post('/telemetry', telemetryLimiter, express.json(), async (req, res) => {
+  const { session, events } = req.body || {};
+
+  if (!session || typeof session !== 'string') {
+    return res.status(400).json({ ok: false, error: 'Missing session' });
+  }
+  if (!Array.isArray(events) || events.length === 0 || events.length > 50) {
+    return res.status(400).json({ ok: false, error: 'Invalid events array (1-50 items)' });
+  }
+
+  try {
+    const valid = await db.validateSession(session);
+    if (!valid) {
+      return res.status(401).json({ ok: false, error: 'Invalid session' });
+    }
+
+    await db.insertTelemetry(session, events);
+    return res.json({ ok: true });
+  } catch (err) {
+    console.error('[ZH API] telemetry error:', err);
+    return res.status(500).json({ ok: false, error: 'Internal error' });
   }
 });
 

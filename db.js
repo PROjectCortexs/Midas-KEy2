@@ -1,6 +1,6 @@
 const { MongoClient } = require('mongodb');
 
-let db, keys, sessions;
+let db, keys, sessions, telemetry;
 
 async function init() {
   const client = new MongoClient(process.env.DATABASE_URL);
@@ -17,6 +17,11 @@ async function init() {
   // Session indexes
   await sessions.createIndex({ session_id: 1 }, { unique: true });
   await sessions.createIndex({ expires_at: 1 }, { expireAfterSeconds: 0 }); // TTL auto-cleanup
+
+  // Telemetry collection with 30-day TTL auto-cleanup
+  telemetry = db.collection('telemetry');
+  await telemetry.createIndex({ created_at: 1 }, { expireAfterSeconds: 30 * 24 * 60 * 60 });
+  await telemetry.createIndex({ session_id: 1 });
 
   console.log('[ZH DB] Connected to MongoDB');
 }
@@ -150,6 +155,22 @@ async function validateSession(sessionId) {
   return !!doc;
 }
 
+/**
+ * Inserts telemetry events in bulk. Each event gets the session ID and timestamp.
+ * @param {string} sessionId
+ * @param {Array} events - Array of { event, data, timestamp }
+ */
+async function insertTelemetry(sessionId, events) {
+  const docs = events.map(e => ({
+    session_id: sessionId,
+    event: String(e.event || 'unknown').slice(0, 64),
+    data: typeof e.data === 'object' && e.data !== null ? e.data : {},
+    client_ts: e.timestamp || null,
+    created_at: new Date(),
+  }));
+  await telemetry.insertMany(docs);
+}
+
 module.exports = {
   init,
   getActiveKey,
@@ -164,4 +185,5 @@ module.exports = {
   validateAndBind,
   createSession,
   validateSession,
+  insertTelemetry,
 };
