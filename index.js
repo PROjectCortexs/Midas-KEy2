@@ -239,21 +239,45 @@ client.on(Events.InteractionCreate, async (interaction) => {
 });
 // ── HTTP API (used by zerohuman.lua to validate keys) ───────────────────────
 const app = express();
+const rateLimit = require('express-rate-limit');
 
-app.get('/validate', async (req, res) => {
-  // Shared secret — set API_SECRET in Railway env vars
-  const secret = req.headers['x-api-secret'];
-  if (!process.env.API_SECRET || secret !== process.env.API_SECRET) {
-    return res.status(401).json({ valid: false, error: 'Unauthorized' });
+// Rate limit: 5 attempts per IP per minute on /validate
+const validateLimiter = rateLimit({
+  windowMs: 60_000,
+  max: 5,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { valid: false, error: 'Rate limited — try again later' },
+});
+
+app.post('/validate', validateLimiter, express.json(), async (req, res) => {
+  const { key, hwid, userId } = req.body || {};
+
+  if (!key || typeof key !== 'string') {
+    return res.status(400).json({ valid: false, error: 'Missing key' });
+  }
+  if (!hwid || typeof hwid !== 'string' || !userId || typeof userId !== 'string') {
+    return res.status(400).json({ valid: false, error: 'Missing identity (hwid/userId)' });
   }
 
-  const key = (req.query.key || '').trim().toUpperCase();
-  if (!key) return res.status(400).json({ valid: false, error: 'Missing key' });
+  const keyUpper = key.trim().toUpperCase();
 
   try {
-    const isValid = await db.validateKey(key);
-    return res.json({ valid: isValid });
+    const doc = await db.validateAndBind(keyUpper, hwid, String(userId));
+
+    if (!doc) {
+      return res.json({ valid: false });
+    }
+
+    // Generate a short-lived session token
+    const session = crypto.randomUUID();
+    await db.createSession(session, keyUpper, hwid, String(userId));
+
+    return res.json({ valid: true, session });
   } catch (err) {
+    if (err.message === 'HWID_MISMATCH') {
+      return res.status(403).json({ valid: false, error: 'Key is bound to another device' });
+    }
     console.error('[ZH API] validate error:', err);
     return res.status(500).json({ valid: false, error: 'Internal error' });
   }
