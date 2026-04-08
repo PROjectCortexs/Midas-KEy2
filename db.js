@@ -1,6 +1,6 @@
 const { MongoClient } = require('mongodb');
 
-let db, keys, sessions, telemetry;
+let db, keys, sessions, telemetry, system_config;
 
 async function init() {
   const client = new MongoClient(process.env.DATABASE_URL);
@@ -8,6 +8,7 @@ async function init() {
   db = client.db();                       // uses the DB name from the connection string
   keys = db.collection('keys');
   sessions = db.collection('sessions');
+  system_config = db.collection('system_config');
 
   // Indexes for fast lookups
   await keys.createIndex({ key_string: 1 }, { unique: true });
@@ -23,8 +24,51 @@ async function init() {
   await telemetry.createIndex({ created_at: 1 }, { expireAfterSeconds: 30 * 24 * 60 * 60 });
   await telemetry.createIndex({ session_id: 1 });
 
+  // Initialize default system config if not exists
+  const maint = await system_config.findOne({ _id: 'maintenance' });
+  if (!maint) await system_config.insertOne({ _id: 'maintenance', active: false });
+
+  const statusMsg = await system_config.findOne({ _id: 'status_message' });
+  if (!statusMsg) await system_config.insertOne({ _id: 'status_message', channelId: null, messageId: null });
+
+  const overrides = await system_config.findOne({ _id: 'status_overrides' });
+  if (!overrides) await system_config.insertOne({ _id: 'status_overrides', "Key System": null, "Discord Bot": null, "Database": null });
+
   console.log('[ZH DB] Connected to MongoDB');
 }
+
+// --- System Config Methods ---
+
+async function fetchMaintenance() {
+  const doc = await system_config.findOne({ _id: 'maintenance' });
+  return doc ? doc.active : false;
+}
+
+async function setMaintenance(active) {
+  await system_config.updateOne({ _id: 'maintenance' }, { $set: { active } }, { upsert: true });
+}
+
+async function getStatusMessage() {
+  const doc = await system_config.findOne({ _id: 'status_message' });
+  return doc || { channelId: null, messageId: null };
+}
+
+async function updateStatusMessage(channelId, messageId) {
+  await system_config.updateOne({ _id: 'status_message' }, { $set: { channelId, messageId } }, { upsert: true });
+}
+
+async function getStatusOverrides() {
+  const doc = await system_config.findOne({ _id: 'status_overrides' });
+  return doc || { "Key System": null, "Discord Bot": null, "Database": null };
+}
+
+async function setStatusOverride(service, status) {
+  const update = {};
+  update[service] = status; // either "Online", "Degraded", "Offline", "Maintenance", or null to clear
+  await system_config.updateOne({ _id: 'status_overrides' }, { $set: update }, { upsert: true });
+}
+
+// ------------------------------
 
 async function getActiveKey(userId) {
   const doc = await keys.findOne({
@@ -186,4 +230,11 @@ module.exports = {
   createSession,
   validateSession,
   insertTelemetry,
+  fetchMaintenance,
+  setMaintenance,
+  getStatusMessage,
+  updateStatusMessage,
+  getStatusOverrides,
+  setStatusOverride,
+  getDbInstance: () => db, // Required for explicit ping checking
 };
