@@ -1,22 +1,43 @@
 require('dotenv').config();
 
-const { Client, GatewayIntentBits, Events, REST, Routes, SlashCommandBuilder, EmbedBuilder } = require('discord.js');
+const { Client, GatewayIntentBits, Events, REST, Routes, SlashCommandBuilder, EmbedBuilder, MessageFlags } = require('discord.js');
 const crypto  = require('crypto');
 const express = require('express');
 const db      = require('./db');
 
-// ── Validate required env vars ──────────────────────────────────────────────
+let botStopping = false;
+
+// ▬▬▬ Validate required env vars ▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬
 const { BOT_TOKEN, DATABASE_URL, OWNER_ID } = process.env;
 if (!BOT_TOKEN || !DATABASE_URL || !OWNER_ID) {
   console.error('Missing required environment variables: BOT_TOKEN, DATABASE_URL, OWNER_ID');
   process.exit(1);
 }
 
-// ── Slash command definitions ────────────────────────────────────────────────
+// ▬▬▬ Slash command definitions ▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬
 const commands = [
   new SlashCommandBuilder()
     .setName('key')
     .setDescription('Get your ZeroHuman access key'),
+  
+  new SlashCommandBuilder()
+    .setName('keystart')
+    .setDescription('Staff only: Exits global key maintenance'),
+  
+  new SlashCommandBuilder()
+    .setName('keystop')
+    .setDescription('Staff only: Enters global key maintenance'),
+    
+  new SlashCommandBuilder()
+    .setName('status')
+    .setDescription('Status configuration')
+    .addSubcommand(sub => sub.setName('init').setDescription('Initialize status channel here'))
+    .addSubcommand(sub =>
+      sub.setName('set')
+        .setDescription('Set status override')
+        .addStringOption(opt => opt.setName('service').setDescription('Service').setRequired(true).addChoices({name:'Key System', value:'Key System'},{name:'Discord Bot', value:'Discord Bot'},{name:'Database', value:'Database'}))
+        .addStringOption(opt => opt.setName('state').setDescription('State').setRequired(true).addChoices({name:'Online', value:'Online'},{name:'Degraded', value:'Degraded'},{name:'Offline', value:'Offline'},{name:'Maintenance', value:'Maintenance'},{name:'Clear Override', value:'Clear'}))
+    ),
 
   new SlashCommandBuilder()
     .setName('admin')
@@ -50,12 +71,12 @@ const commands = [
     ),
 ].map(c => c.toJSON());
 
-// ── Discord client ───────────────────────────────────────────────────────────────────
+// ▬▬▬ Discord client ▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬
 const client = new Client({
   intents: [GatewayIntentBits.Guilds],
 });
 
-// ── Helpers ──────────────────────────────────────────────────────────────────────────
+// ▬▬▬ Helpers ▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬
 
 /** Generates a key in the format ZH-XXXX-XXXX-XXXX (random hex, uppercase). */
 function generateKey() {
@@ -63,18 +84,12 @@ function generateKey() {
   return `ZH-${seg()}-${seg()}-${seg()}`;
 }
 
-/**
- * Returns the user's active key, or creates a brand-new one.
- * @param {string} userId
- * @returns {{ key: string, expiresAt: Date, isNew: boolean }}
- */
 async function getOrCreateKey(userId) {
   const existing = await db.getActiveKey(userId);
   if (existing) {
     return { key: existing.key_string, expiresAt: new Date(existing.expires_at), isNew: false };
   }
 
-  // Collision guard (practically impossible but good practice)
   let keyString = null;
   for (let i = 0; i < 10; i++) {
     const candidate = generateKey();
@@ -89,22 +104,95 @@ async function getOrCreateKey(userId) {
   return { key: keyString, expiresAt, isNew: true };
 }
 
-/** Formats an expiry Date as a Discord timestamp tag. */
 function expireTag(date) {
   return `<t:${Math.floor(new Date(date).getTime() / 1000)}:R>`;
 }
 
-// ── Ready ────────────────────────────────────────────────────────────────────────────
+// ---- Auto-detection Status Embed Updater ----
+async function updateStatusEmbed() {
+  try {
+    const { channelId, messageId } = await db.getStatusMessage();
+    if (!channelId) return; // Not initialized
+    
+    const overrides = await db.getStatusOverrides();
+    const isMaintenance = await db.fetchMaintenance();
+    
+    // Check DB Ping
+    let dbOk = false;
+    try {
+      const pingRes = await db.getDbInstance().command({ ping: 1 });
+      dbOk = (pingRes.ok === 1);
+    } catch(e) {}
+    
+    // Check local HTTP endpoint ping to simulate Railway health
+    let apiPing = false;
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 3000);
+      const fetchRes = await fetch('http://localhost:' + (process.env.PORT || 3000) + '/health', { signal: controller.signal });
+      clearTimeout(timeoutId);
+      if (fetchRes.ok) apiPing = true;
+    } catch(e) {}
+
+    // Discord Bot heartbeat (websocket ping)
+    const isDiscordOk = client.isReady() && client.ws.ping >= 0;
+
+    const autoStates = {
+      "Key System": isMaintenance ? "Maintenance" : ((dbOk && apiPing) ? "Online" : (!dbOk && !apiPing ? "Offline" : "Degraded")),
+      "Discord Bot": botStopping ? "Offline" : (isDiscordOk ? "Online" : "Offline"),
+      "Database": dbOk ? "Online" : "Offline"
+    };
+    
+    const finalStates = {
+      "Key System": overrides["Key System"] || autoStates["Key System"],
+      "Discord Bot": overrides["Discord Bot"] || autoStates["Discord Bot"],
+      "Database": overrides["Database"] || autoStates["Database"],
+    };
+    
+    const emojis = {
+      "Online": "🟢",
+      "Degraded": "🟡",
+      "Offline": "🔴",
+      "Maintenance": "🔧"
+    };
+
+    const embed = new EmbedBuilder()
+      .setTitle('ZeroHuman Services Status')
+      .setColor(0x1a1a1a)
+      .addFields(
+        { name: 'Key System', value: `${emojis[finalStates["Key System"]]} ${finalStates["Key System"]}`, inline: false },
+        { name: 'Discord Bot', value: `${emojis[finalStates["Discord Bot"]]} ${finalStates["Discord Bot"]}`, inline: false },
+        { name: 'Database', value: `${emojis[finalStates["Database"]]} ${finalStates["Database"]}`, inline: false }
+      )
+      .setDescription(`Last updated: <t:${Math.floor(Date.now() / 1000)}:R>`);
+      
+    const channel = await client.channels.fetch(channelId).catch(()=>null);
+    if (!channel) return;
+    
+    if (messageId) {
+      const msg = await channel.messages.fetch(messageId).catch(()=>null);
+      if (msg) {
+        await msg.edit({ embeds: [embed] });
+        return;
+      }
+    }
+    // If msg missing, make a new one
+    const newMsg = await channel.send({ embeds: [embed] });
+    await db.updateStatusMessage(channel.id, newMsg.id);
+  } catch(e) {
+     console.error("Status update error:", e);
+  }
+}
+
+// ▬▬▬ Ready ▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬
 client.once(Events.ClientReady, async () => {
   await db.init();
   console.log(`[ZH Bot] Logged in as ${client.user.tag}`);
 
-  // Register slash commands globally
   const rest = new REST().setToken(BOT_TOKEN);
   await rest.put(Routes.applicationCommands(client.user.id), { body: commands });
   console.log('[ZH Bot] Slash commands registered');
 
-  // Clean up expired keys every hour
   setInterval(async () => {
     try {
       const n = await db.cleanExpired();
@@ -113,22 +201,26 @@ client.once(Events.ClientReady, async () => {
       console.error('[ZH Bot] Cleanup error:', err);
     }
   }, 60 * 60 * 1000);
+  
+  // Status check every 3 minutes
+  setInterval(updateStatusEmbed, 3 * 60 * 1000);
+  await updateStatusEmbed();
 });
 
-// ── Interaction handler ───────────────────────────────────────────────────────────────
+// ▬▬▬ Interaction handler ▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬
 client.on(Events.InteractionCreate, async (interaction) => {
   if (!interaction.isChatInputCommand()) return;
 
   const { commandName } = interaction;
 
-  // ── /key — get or return active key (all users, ephemeral) ───────────────────────
+  // ▬▬▬ /key ▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬
   if (commandName === 'key') {
-    await interaction.deferReply({ ephemeral: true });
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     try {
       const { key, expiresAt, isNew } = await getOrCreateKey(interaction.user.id);
       const embed = new EmbedBuilder()
         .setColor(0x1a1a1a)
-        .setTitle('🔑 Your ZeroHuman Key')
+        .setTitle('🗝 Your ZeroHuman Key')
         .setDescription(`\`\`\`\n${key}\n\`\`\``)
         .addFields({ name: 'Status', value: isNew ? '✨ New key generated' : '♻️ Existing key', inline: true })
         .addFields({ name: 'Expires', value: expireTag(expiresAt), inline: true })
@@ -137,95 +229,115 @@ client.on(Events.InteractionCreate, async (interaction) => {
       await interaction.editReply({ embeds: [embed] });
     } catch (err) {
       console.error('[ZH Bot] /key error:', err);
-      const embed = new EmbedBuilder().setColor(0xff0000).setDescription('❌ Something went wrong. Please try again later.');
+      const embed = new EmbedBuilder().setColor(0xff0000).setDescription("❌ Something went wrong. Please try again later.");
       await interaction.editReply({ embeds: [embed] });
     }
     return;
   }
+  
+  if (commandName === 'keystart' || commandName === 'keystop' || commandName === 'status') {
+    if (interaction.user.id !== OWNER_ID) {
+      return interaction.reply({ embeds: [new EmbedBuilder().setColor(0xff0000).setDescription('❌ Unauthorized.')], flags: MessageFlags.Ephemeral });
+    }
+    
+    if (commandName === 'keystार्ट') {
+       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+       await db.setMaintenance(false);
+       await updateStatusEmbed();
+       await interaction.editReply('✅ Key system maintenance reverted. Keys are working again.');
+    } 
+    else if (commandName === 'keystop') {
+       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+       await db.setMaintenance(true);
+       await updateStatusEmbed();
+       await interaction.editReply('🔧 Key system placed in Maintenance Mode! Keys will return INVALID to shells.');
+    }
+    else if (commandName === 'status') {
+       const sub = interaction.options.getSubcommand();
+       if (sub === 'init') {
+          await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+          const mMsg = await interaction.channel.send("Initializing Status...");
+          await db.updateStatusMessage(interaction.channel.id, mMsg.id);
+          await updateStatusEmbed();
+          await interaction.editReply('✅ Channel mapped for status embeds.');
+       } else if (sub === 'set') {
+          await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+          const s = interaction.options.getString('service');
+          const st = interaction.options.getString('state');
+          await db.setStatusOverride(s, st === 'Clear Override' ? null : st);
+          await updateStatusEmbed();
+          await interaction.editReply(`✅ Override set for ${s}.`);
+       }
+    }
+    return;
+  }
 
-  // ── /admin — owner only, all replies ephemeral ───────────────────────────────────
+  // ▬▬▬ /admin ▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬
   if (commandName === 'admin') {
     if (interaction.user.id !== OWNER_ID) {
       const embed = new EmbedBuilder().setColor(0xff0000).setDescription('❌ You are not authorized to use admin commands.');
-      return interaction.reply({ embeds: [embed], ephemeral: true });
+      return interaction.reply({ embeds: [embed], flags: MessageFlags.Ephemeral });
     }
 
-    await interaction.deferReply({ ephemeral: true });
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     const sub = interaction.options.getSubcommand();
 
     try {
-      // /admin generate @user
-      if (sub === 'generate') {
+      if (sub === "generate") {
         const target = interaction.options.getUser('user');
         await db.revokeByUser(target.id);
-
-        let keyString = null;
+        let keyString = generateKey();
         for (let i = 0; i < 10; i++) {
           const candidate = generateKey();
           if (!(await db.isKeyTaken(candidate))) { keyString = candidate; break; }
         }
-        if (!keyString) throw new Error('Could not generate unique key');
-
         const expiresAt = await db.createKey(keyString, target.id);
         const embed = new EmbedBuilder()
           .setColor(0x00c853)
           .setTitle('✅ Key Generated')
           .addFields({ name: 'User', value: `<@${target.id}>`, inline: true })
-          .addFields({ name: 'Key', value: `\`${keyString}\``, inline: false })
+          .addFields({ name: 'Key', value: `\`\`\`${keyString}\`\`\``, inline: false })
           .addFields({ name: 'Expires', value: expireTag(expiresAt), inline: true })
           .setTimestamp();
         await interaction.editReply({ embeds: [embed] });
 
-      // /admin revoke @user | key:ZH-XXXX
       } else if (sub === 'revoke') {
         const target = interaction.options.getUser('user');
         const keyArg = interaction.options.getString('key')?.toUpperCase();
-
         if (!target && !keyArg) {
-          const errEmbed = new EmbedBuilder().setColor(0xff0000).setDescription('❌ Provide either a user or a key string.');
-          return interaction.editReply({ embeds: [errEmbed] });
+          return interaction.editReply({ embeds: [new EmbedBuilder().setColor(0xff0000).setDescription('❌ Provide either a user or a key string.')] });
         }
-
-        const revoked = target
-          ? await db.revokeByUser(target.id)
-          : await db.revokeByKey(keyArg);
-
+        const revoked = target ? await db.revokeByUser(target.id) : await db.revokeByKey(keyArg);
         const embed = revoked
-          ? new EmbedBuilder().setColor(0x00c853).setTitle('✅ Key Revoked').setDescription(`\`${revoked}\``).setTimestamp()
-          : new EmbedBuilder().setColor(0xff0000).setDescription('❌ No active key found for that target.');
+          ? new EmbedBuilder().setColor(0x00c853).setTitle("✅ Key Revoked").setDescription(`\`\`\`${revoked}\`\`\``).setTimestamp()
+          : new EmbedBuilder().setColor(0xff0000).setDescription("❌ No active key found for that target.");
         await interaction.editReply({ embeds: [embed] });
 
-      // /admin stats
       } else if (sub === 'stats') {
         const s = await db.getStats();
         const embed = new EmbedBuilder()
           .setColor(0x1a1a1a)
           .setTitle('📊 Key Statistics')
           .addFields(
-            { name: 'Active', value: s.active, inline: true },
-            { name: 'Expired', value: s.expired, inline: true },
-            { name: 'Total', value: s.total, inline: true },
+            { name: 'Active', value: String(s.active), inline: true },
+            { name: 'Expired', value: String(s.expired), inline: true },
+            { name: 'Total', value: String(s.total), inline: true },
           )
           .setTimestamp();
         await interaction.editReply({ embeds: [embed] });
 
-      // /admin list [active|all]
       } else if (sub === 'list') {
         const activeOnly = interaction.options.getString('filter') !== 'all';
         const rows = await db.listKeys(activeOnly, 20);
         if (rows.length === 0) {
-          const empty = new EmbedBuilder().setColor(0xff9800).setDescription('No keys found.');
-          return interaction.editReply({ embeds: [empty] });
+          return interaction.editReply({ embeds: [new EmbedBuilder().setColor(0xff9800).setDescription('No keys found.')] });
         }
-
-        const lines = rows.map(r =>
-          `\`${r.key_string}\` — <@${r.discord_user_id}> — expires ${expireTag(r.expires_at)}`
-        );
+        const lines = rows.map(r => `\`\`\`${r.key_string}\`\`\` — <@${r.discord_user_id}> — expires ${expireTag(r.expires_at)}`);
         const desc = lines.join('\n');
         const embed = new EmbedBuilder()
           .setColor(0x1a1a1a)
-          .setTitle(`📋 Keys — ${activeOnly ? 'Active' : 'All'} (up to 20)`)
-          .setDescription(desc.length <= 4096 ? desc : desc.slice(0, 4093) + '…')
+          .setTitle(`🗂 Keys — ${activeOnly ? 'Active' : 'All'} (up to 20)`)
+          .setDescription(desc.length <= 4096 ? desc : desc.slice(0, 4093) + '...')
           .setTimestamp();
         await interaction.editReply({ embeds: [embed] });
       }
@@ -237,14 +349,13 @@ client.on(Events.InteractionCreate, async (interaction) => {
     }
   }
 });
-// ── HTTP API (used by zerohuman.lua to validate keys) ───────────────────────
+
+// ▬▬▬ HTTP API ▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬
 const app = express();
 const rateLimit = require('express-rate-limit');
 
-// Railway routes through a reverse proxy — required for accurate per-IP rate limiting
 app.set('trust proxy', 1);
 
-// Rate limit: 5 attempts per IP per minute on /validate
 const validateLimiter = rateLimit({
   windowMs: 60_000,
   max: 5,
@@ -254,6 +365,12 @@ const validateLimiter = rateLimit({
 });
 
 app.post('/validate', validateLimiter, express.json(), async (req, res) => {
+  // --- Maintenance Check ---
+  const isMaint = await db.fetchMaintenance();
+  if (isMaint) {
+     return res.status(200).json({ valid: false, error: "MAINTENANCE" }); // Explicit JSON format the script handles
+  }
+  
   const { key, hwid, userId } = req.body || {};
 
   if (!key || typeof key !== 'string') {
@@ -272,7 +389,6 @@ app.post('/validate', validateLimiter, express.json(), async (req, res) => {
       return res.json({ valid: false });
     }
 
-    // Generate a short-lived session token
     const session = crypto.randomUUID();
     await db.createSession(session, keyUpper, hwid, String(userId));
 
@@ -286,7 +402,6 @@ app.post('/validate', validateLimiter, express.json(), async (req, res) => {
   }
 });
 
-// ── Telemetry endpoint (app stability data only, requires valid session) ────
 const telemetryLimiter = rateLimit({
   windowMs: 60_000,
   max: 10,
@@ -297,7 +412,6 @@ const telemetryLimiter = rateLimit({
 
 app.post('/telemetry', telemetryLimiter, express.json(), async (req, res) => {
   const { session, events } = req.body || {};
-
   if (!session || typeof session !== 'string') {
     return res.status(400).json({ ok: false, error: 'Missing session' });
   }
@@ -319,12 +433,18 @@ app.post('/telemetry', telemetryLimiter, express.json(), async (req, res) => {
   }
 });
 
-// Health-check endpoint (Railway uses this to confirm the service is up)
 app.get('/health', (_req, res) => res.json({ status: 'ok' }));
 
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => console.log(`[ZH API] Listening on port ${PORT}`));
-// ── Start ────────────────────────────────────────────────────────────────────────────
+const server = app.listen(PORT, () => console.log(`[ZH API] Listening on port ${PORT}`));
+
+process.on('SIGTERM', async () => {
+   botStopping = true;
+   await updateStatusEmbed().catch(()=>{});
+   process.exit(0);
+});
+
+// ▬▬▬ Start ▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬
 client.login(BOT_TOKEN).catch(err => {
   console.error('[ZH Bot] Login failed:', err);
   process.exit(1);
