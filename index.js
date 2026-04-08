@@ -240,7 +240,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
       return interaction.reply({ embeds: [new EmbedBuilder().setColor(0xff0000).setDescription('❌ Unauthorized.')], flags: MessageFlags.Ephemeral });
     }
     
-    if (commandName === 'keystार्ट') {
+    if (commandName === 'keystart') {
        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
        await db.setMaintenance(false);
        await updateStatusEmbed();
