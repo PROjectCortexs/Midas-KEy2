@@ -18,7 +18,7 @@ if (!BOT_TOKEN || !DATABASE_URL || !OWNER_ID) {
 const commands = [
   new SlashCommandBuilder()
     .setName('key')
-    .setDescription('Get your ZeroHuman access key'),
+    .setDescription('Get your MIDAS access key'),
   
   new SlashCommandBuilder()
     .setName('keystart')
@@ -51,7 +51,7 @@ const commands = [
       sub.setName('revoke')
         .setDescription('Revoke a key by user or key string')
         .addUserOption(opt => opt.setName('user').setDescription('Target user'))
-        .addStringOption(opt => opt.setName('key').setDescription('Key string (e.g. ZH-XXXX-XXXX-XXXX)'))
+        .addStringOption(opt => opt.setName('key').setDescription('Key string (e.g. MD-XXXX-XXXX-XXXX)'))
     )
     .addSubcommand(sub =>
       sub.setName('stats')
@@ -78,10 +78,10 @@ const client = new Client({
 
 // ▬▬▬ Helpers ▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬
 
-/** Generates a key in the format ZH-XXXX-XXXX-XXXX (random hex, uppercase). */
+/** Generates a key in the format MD-XXXX-XXXX-XXXX (random hex, uppercase). */
 function generateKey() {
   const seg = () => crypto.randomBytes(2).toString('hex').toUpperCase();
-  return `ZH-${seg()}-${seg()}-${seg()}`;
+  return `MD-${seg()}-${seg()}-${seg()}`;
 }
 
 async function getOrCreateKey(userId) {
@@ -157,7 +157,7 @@ async function updateStatusEmbed() {
     };
 
     const embed = new EmbedBuilder()
-      .setTitle('ZeroHuman Services Status')
+      .setTitle('MIDAS Services Status')
       .setColor(0x1a1a1a)
       .addFields(
         { name: 'Key System', value: `${emojis[finalStates["Key System"]]} ${finalStates["Key System"]}`, inline: false },
@@ -187,18 +187,18 @@ async function updateStatusEmbed() {
 // ▬▬▬ Ready ▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬
 client.once(Events.ClientReady, async () => {
   await db.init();
-  console.log(`[ZH Bot] Logged in as ${client.user.tag}`);
+  console.log(`[MIDAS Bot] Logged in as ${client.user.tag}`);
 
   const rest = new REST().setToken(BOT_TOKEN);
   await rest.put(Routes.applicationCommands(client.user.id), { body: commands });
-  console.log('[ZH Bot] Slash commands registered');
+  console.log('[MIDAS Bot] Slash commands registered');
 
   setInterval(async () => {
     try {
       const n = await db.cleanExpired();
-      if (n > 0) console.log(`[ZH Bot] Cleaned ${n} expired key(s)`);
+      if (n > 0) console.log(`[MIDAS Bot] Cleaned ${n} expired key(s)`);
     } catch (err) {
-      console.error('[ZH Bot] Cleanup error:', err);
+      console.error('[MIDAS Bot] Cleanup error:', err);
     }
   }, 60 * 60 * 1000);
   
@@ -220,15 +220,15 @@ client.on(Events.InteractionCreate, async (interaction) => {
       const { key, expiresAt, isNew } = await getOrCreateKey(interaction.user.id);
       const embed = new EmbedBuilder()
         .setColor(0x1a1a1a)
-        .setTitle('🗝 Your ZeroHuman Key')
+        .setTitle('🗝 Your MIDAS Key')
         .setDescription(`\`\`\`\n${key}\n\`\`\``)
         .addFields({ name: 'Status', value: isNew ? '✨ New key generated' : '♻️ Existing key', inline: true })
         .addFields({ name: 'Expires', value: expireTag(expiresAt), inline: true })
-        .setFooter({ text: 'ZeroHuman • Keep your key private' })
+        .setFooter({ text: 'MIDAS • Keep your key private' })
         .setTimestamp();
       await interaction.editReply({ embeds: [embed] });
     } catch (err) {
-      console.error('[ZH Bot] /key error:', err);
+      console.error('[MIDAS Bot] /key error:', err);
       const embed = new EmbedBuilder().setColor(0xff0000).setDescription("❌ Something went wrong. Please try again later.");
       await interaction.editReply({ embeds: [embed] });
     }
@@ -343,7 +343,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
       }
 
     } catch (err) {
-      console.error(`[ZH Bot] /admin ${sub} error:`, err);
+      console.error(`[MIDAS Bot] /admin ${sub} error:`, err);
       const embed = new EmbedBuilder().setColor(0xff0000).setDescription('❌ Something went wrong.');
       await interaction.editReply({ embeds: [embed] });
     }
@@ -397,7 +397,7 @@ app.post('/validate', validateLimiter, express.json(), async (req, res) => {
     if (err.message === 'HWID_MISMATCH') {
       return res.status(403).json({ valid: false, error: 'Key is bound to another device' });
     }
-    console.error('[ZH API] validate error:', err);
+    console.error('[MIDAS API] validate error:', err);
     return res.status(500).json({ valid: false, error: 'Internal error' });
   }
 });
@@ -428,7 +428,7 @@ app.post('/telemetry', telemetryLimiter, express.json(), async (req, res) => {
     await db.insertTelemetry(session, events);
     return res.json({ ok: true });
   } catch (err) {
-    console.error('[ZH API] telemetry error:', err);
+    console.error('[MIDAS API] telemetry error:', err);
     return res.status(500).json({ ok: false, error: 'Internal error' });
   }
 });
@@ -436,7 +436,7 @@ app.post('/telemetry', telemetryLimiter, express.json(), async (req, res) => {
 app.get('/health', (_req, res) => res.json({ status: 'ok' }));
 
 const PORT = process.env.PORT || 3000;
-const server = app.listen(PORT, () => console.log(`[ZH API] Listening on port ${PORT}`));
+const server = app.listen(PORT, () => console.log(`[MIDAS API] Listening on port ${PORT}`));
 
 process.on('SIGTERM', async () => {
    botStopping = true;
@@ -446,6 +446,6 @@ process.on('SIGTERM', async () => {
 
 // ▬▬▬ Start ▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬
 client.login(BOT_TOKEN).catch(err => {
-  console.error('[ZH Bot] Login failed:', err);
+  console.error('[MIDAS Bot] Login failed:', err);
   process.exit(1);
 });

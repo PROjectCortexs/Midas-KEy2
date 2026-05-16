@@ -34,7 +34,7 @@ async function init() {
   const overrides = await system_config.findOne({ _id: 'status_overrides' });
   if (!overrides) await system_config.insertOne({ _id: 'status_overrides', "Key System": null, "Discord Bot": null, "Database": null });
 
-  console.log('[ZH DB] Connected to MongoDB');
+  console.log('[MIDAS DB] Connected to MongoDB');
 }
 
 // --- System Config Methods ---
